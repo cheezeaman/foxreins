@@ -175,5 +175,9 @@ foxreins\
     popup/options/log/confirm/wait .html/.js   the small windows you see
   update.cmd                  one-click updater
   RESEARCH.md                 what already exists for Firefox and why this was built
+  LICENSE                     MIT license
 ```
 Your secret and the server's audit log live in `%USERPROFILE%\.foxreins\`.
+
+## License
+MIT - see [LICENSE](LICENSE). Use at your own risk: it controls your browser.
