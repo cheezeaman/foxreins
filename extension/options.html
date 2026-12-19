@@ -1,0 +1,29 @@
+<!DOCTYPE html><html><head><meta charset="utf-8"><title>Foxreins settings</title><link rel="stylesheet" href="style.css">
+<style>body{max-width:720px;margin:auto}</style></head><body>
+<h1>Foxreins settings</h1>
+<div id="status" class="box">…</div>
+<h2>1. Shared secret</h2>
+<p class="muted">On your PC, open Command Prompt and run<br><code>node "%USERPROFILE%\foxreins\server\foxreins-server.js" --show-secret</code><br>then paste the secret here. It proves to Firefox that it is talking to <em>your</em> Foxreins server.</p>
+<input id="secret" type="password" autocomplete="off" placeholder="paste the secret here">
+<p class="muted" id="fp"></p>
+<h2>2. Allowed sites</h2>
+<p class="muted">Claude can only see and use sites on this list, one per line. The default <code>*</code> allows every website. Examples:<br>
+<code>192.168.1.10</code> = that address, http or https, any port<br>
+<code>https://192.168.1.20:8006</code> = exactly that address and port<br>
+<code>192.168.1.*</code> = every address 192.168.1.x<br>
+<code>*</code> = every website (Claude can then use any site you are logged into)</p>
+<textarea id="allowlist" spellcheck="false"></textarea>
+<h2>3. Port (normally leave as 8765)</h2>
+<input id="port" type="number" min="1024" max="65535">
+<p><button id="save" class="primary">Save</button> <span id="saved" class="ok"></span></p>
+<h2>Safety rules that are always on</h2>
+<ul class="muted">
+<li>Only connects to 127.0.0.1 (this computer). Nothing listens on your network. No telemetry.</li>
+<li>Claude can never type into password / secret fields. It must pause and let you type.</li>
+<li>Buttons that save or change something (Apply, Save, Submit, OK, Reset, Reboot, power…) open a window where <b>you</b> must press Allow.</li>
+<li>An orange frame and a STOP button show on every tab Claude controls.</li>
+<li>Certificate warnings are never bypassed; you accept them yourself.</li>
+<li>Every action is written to the audit log.</li>
+</ul>
+<p><a href="log.html">Open the audit log</a></p>
+<script src="options.js"></script></body></html>

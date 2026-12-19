@@ -1,0 +1,46 @@
+{
+  "manifest_version": 2,
+  "name": "Foxreins",
+  "version": "1.1.2",
+  "description": "Lets Claude click, type and read pages on sites you allow, while you watch. Local only, with a STOP button, password guard, change confirmations and an audit log.",
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "foxreins@local",
+      "strict_min_version": "115.0"
+    }
+  },
+  "permissions": [
+    "<all_urls>",
+    "tabs",
+    "webNavigation",
+    "storage"
+  ],
+  "background": {
+    "scripts": [
+      "background.js"
+    ],
+    "persistent": true
+  },
+  "browser_action": {
+    "default_title": "Foxreins",
+    "default_popup": "popup.html",
+    "default_icon": "icon.svg"
+  },
+  "icons": {
+    "48": "icon.svg",
+    "96": "icon.svg"
+  },
+  "options_ui": {
+    "page": "options.html",
+    "open_in_tab": true
+  },
+  "commands": {
+    "stop-claude": {
+      "suggested_key": {
+        "default": "Alt+Shift+X"
+      },
+      "description": "STOP: immediately block Claude from controlling the browser"
+    }
+  },
+  "content_security_policy": "script-src 'self'; object-src 'none'; connect-src ws://127.0.0.1:*"
+}
