@@ -77,8 +77,8 @@ yourself; you will paste it into Firefox in Step 5.
 > ```bat
 > claude mcp add foxreins -- node "%USERPROFILE%\foxreins\server\foxreins-server.js"
 > ```
-> Only one copy of the Foxreins server can hold the Firefox connection at a time; a second copy
-> waits until the first one exits.
+> You can use Foxreins from several Claude windows and Claude Code at the same time: the first
+> server copy owns the Firefox connection and the others share it automatically.
 
 ### Step 5: Load the add-on into Firefox
 1. In Firefox, type `about:debugging#/runtime/this-firefox` in the address bar and press Enter.
@@ -150,6 +150,9 @@ Normal Firefox only keeps add-ons that Mozilla has signed. Two free ways:
   If they differ, paste the secret again. If they match, an old server copy is still running:
   quit Claude, run `netstat -ano | findstr :8765`, end that process with `taskkill /PID <number> /F`,
   and start Claude again.
+* **"Port 8765 is held by a program that is not a compatible Foxreins server"**: an old Foxreins copy
+  from before version 1.2 is still running. Quit Claude and Claude Code, run `update.cmd` (it ends
+  all Foxreins copies), then start Claude again.
 * **Foxreins is greyed out in Claude**: you're in a Cloud session. Start a conversation that runs on
   your computer.
 * **Claude says it can't access the page**: there's probably a certificate warning in the tab.

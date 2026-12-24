@@ -1,7 +1,7 @@
 {
   "manifest_version": 2,
   "name": "Foxreins",
-  "version": "1.1.2",
+  "version": "1.2.0",
   "description": "Lets Claude click, type and read pages on sites you allow, while you watch. Local only, with a STOP button, password guard, change confirmations and an audit log.",
   "browser_specific_settings": {
     "gecko": {

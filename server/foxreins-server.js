@@ -101,40 +101,45 @@ function redactArgs(a) {
   return out;
 }
 
-// ---------------------------------------------------------------- minimal WebSocket server
+// ---------------------------------------------------------------- minimal WebSocket (server and client)
+//
+// Several copies of this server can run at once (the Claude app may start one per conversation or
+// mode, and Claude Code another). Only one can own port 8765 and the Firefox connection: that copy is
+// the "hub". Every other copy is a "peer": it connects to the hub (same machine, same secret) and
+// sends its tool calls through it. If the hub exits, a peer takes over the port and Firefox reconnects.
 
-let ext = null; // { socket, authed, send(obj) }
+let ext = null; // the Firefox add-on connection (hub only)
 const pending = new Map(); // id -> { resolve, timer }
 let nextId = 1;
+let role = 'starting'; // 'hub' | 'peer' | 'starting'
+let hubConn = null; // peer only: connection to the hub
+let listenError = null;
 
-function wsSend(socket, text) {
-  const payload = Buffer.from(text, 'utf8');
+function frame(opcode, payload, mask) {
   const len = payload.length;
   let header;
-  if (len < 126) {
-    header = Buffer.from([0x81, len]);
-  } else if (len < 65536) {
-    header = Buffer.alloc(4);
-    header[0] = 0x81; header[1] = 126; header.writeUInt16BE(len, 2);
-  } else {
-    header = Buffer.alloc(10);
-    header[0] = 0x81; header[1] = 127; header.writeBigUInt64BE(BigInt(len), 2);
-  }
-  socket.write(Buffer.concat([header, payload]));
+  if (len < 126) header = Buffer.from([0x80 | opcode, len]);
+  else if (len < 65536) { header = Buffer.alloc(4); header[0] = 0x80 | opcode; header[1] = 126; header.writeUInt16BE(len, 2); }
+  else { header = Buffer.alloc(10); header[0] = 0x80 | opcode; header[1] = 127; header.writeBigUInt64BE(BigInt(len), 2); }
+  if (!mask) return Buffer.concat([header, payload]);
+  header[1] |= 0x80; // clients must mask
+  const key = crypto.randomBytes(4);
+  const body = Buffer.alloc(len);
+  for (let i = 0; i < len; i++) body[i] = payload[i] ^ key[i & 3];
+  return Buffer.concat([header, key, body]);
+}
+function wsSend(socket, text, mask) { try { socket.write(frame(0x1, Buffer.from(text, 'utf8'), mask)); } catch (_) { /* closed */ } }
+function wsClose(socket, code, mask) {
+  const b = Buffer.alloc(2); b.writeUInt16BE(code || 1000, 0);
+  try { socket.write(frame(0x8, b, mask)); socket.end(); } catch (_) { /* ignore */ }
 }
 
-function wsClose(socket, code) {
-  const b = Buffer.alloc(4);
-  b[0] = 0x88; b[1] = 2; b.writeUInt16BE(code || 1000, 2);
-  try { socket.write(b); socket.end(); } catch (_) { /* ignore */ }
-}
-
-function attachFrameParser(socket, onText) {
-  let buf = Buffer.alloc(0);
+// fromClient=true: frames must be masked (we are the server). false: frames arrive unmasked (we are the client).
+function attachFrameParser(socket, onText, fromClient, head) {
+  let buf = head && head.length ? Buffer.from(head) : Buffer.alloc(0);
   let fragments = [];
-  socket.on('data', (chunk) => {
-    buf = Buffer.concat([buf, chunk]);
-    if (buf.length > 64 * 1024 * 1024) { wsClose(socket, 1009); return; }
+  const pump = () => {
+    if (buf.length > 64 * 1024 * 1024) { wsClose(socket, 1009, !fromClient); return; }
     for (;;) {
       if (buf.length < 2) return;
       const fin = (buf[0] & 0x80) !== 0;
@@ -144,39 +149,46 @@ function attachFrameParser(socket, onText) {
       let off = 2;
       if (len === 126) { if (buf.length < 4) return; len = buf.readUInt16BE(2); off = 4; }
       else if (len === 127) { if (buf.length < 10) return; len = Number(buf.readBigUInt64BE(2)); off = 10; }
-      if (!masked) { wsClose(socket, 1002); return; } // clients must mask
-      if (buf.length < off + 4 + len) return;
-      const mask = buf.subarray(off, off + 4);
-      const data = Buffer.alloc(len);
-      for (let i = 0; i < len; i++) data[i] = buf[off + 4 + i] ^ mask[i & 3];
-      buf = buf.subarray(off + 4 + len);
-      if (opcode === 0x8) { wsClose(socket, 1000); return; }
-      if (opcode === 0x9) { // ping -> pong
-        const h = Buffer.from([0x8a, data.length]);
-        socket.write(Buffer.concat([h, data]));
-        continue;
-      }
-      if (opcode === 0xa) continue; // pong
+      if (masked !== fromClient) { wsClose(socket, 1002, !fromClient); return; }
+      const mlen = masked ? 4 : 0;
+      if (buf.length < off + mlen + len) return;
+      let data = Buffer.from(buf.subarray(off + mlen, off + mlen + len));
+      if (masked) { const m = buf.subarray(off, off + 4); for (let i = 0; i < len; i++) data[i] ^= m[i & 3]; }
+      buf = buf.subarray(off + mlen + len);
+      if (opcode === 0x8) { wsClose(socket, 1000, !fromClient); return; }
+      if (opcode === 0x9) { try { socket.write(frame(0xa, data, !fromClient)); } catch (_) { /* */ } continue; }
+      if (opcode === 0xa) continue;
       if (opcode === 0x1 || opcode === 0x0) {
         fragments.push(data);
         if (fin) { const t = Buffer.concat(fragments).toString('utf8'); fragments = []; onText(t); }
       }
     }
-  });
+  };
+  socket.on('data', (chunk) => { buf = Buffer.concat([buf, chunk]); pump(); });
+  if (buf.length) setImmediate(pump);
+}
+
+const hmacOf = (nonce) => crypto.createHmac('sha256', SECRET).update(nonce).digest('hex');
+function hmacOk(nonce, given) {
+  const a = Buffer.from(hmacOf(nonce)); const b = Buffer.from(String(given || ''));
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
 }
 
 const httpServer = http.createServer((req, res) => {
-  // No HTTP API at all. Only the WebSocket upgrade below is accepted.
+  // No HTTP API at all. Only the WebSocket upgrades below are accepted.
   res.writeHead(404); res.end();
 });
 
-httpServer.on('upgrade', (req, socket) => {
-  const origin = String(req.headers.origin || '');
+httpServer.on('upgrade', (req, socket, head) => {
+  const origin = req.headers.origin;
   const remote = socket.remoteAddress || '';
   const isLoopback = remote === '127.0.0.1' || remote === '::1' || remote === '::ffff:127.0.0.1';
-  // Only a Firefox extension page on this computer may connect. Web pages have http(s) origins.
-  if (!isLoopback || !origin.startsWith('moz-extension://') || req.url !== '/foxreins') {
-    log('rejected connection from ' + remote + ' origin=' + origin);
+  // /foxreins      : the Firefox add-on (an extension page always sends a moz-extension:// Origin)
+  // /foxreins-peer : another copy of this server (Node sends no Origin; browsers always do, so web pages can't use it)
+  const kind = req.url === '/foxreins' && String(origin || '').startsWith('moz-extension://') ? 'ext'
+    : req.url === '/foxreins-peer' && origin === undefined ? 'peer' : null;
+  if (!isLoopback || !kind || role !== 'hub') {
+    log('rejected connection from ' + remote + ' to ' + req.url + ' origin=' + origin);
     socket.end('HTTP/1.1 403 Forbidden\r\n\r\n');
     return;
   }
@@ -188,7 +200,7 @@ httpServer.on('upgrade', (req, socket) => {
   socket.setNoDelay(true);
 
   const nonce = crypto.randomBytes(32).toString('hex');
-  const conn = { socket, authed: false, send: (o) => wsSend(socket, JSON.stringify(o)) };
+  const conn = { socket, authed: false, send: (o) => wsSend(socket, JSON.stringify(o), false) };
   const authTimer = setTimeout(() => { if (!conn.authed) wsClose(socket, 4001); }, 10000);
   conn.send({ type: 'challenge', nonce, server: VERSION });
 
@@ -196,31 +208,36 @@ httpServer.on('upgrade', (req, socket) => {
     let msg;
     try { msg = JSON.parse(text); } catch (_) { return; }
     if (!conn.authed) {
-      if (msg.type !== 'auth' || typeof msg.hmac !== 'string') { wsClose(socket, 4001); return; }
-      const expected = crypto.createHmac('sha256', SECRET).update(nonce).digest('hex');
-      const a = Buffer.from(expected); const b = Buffer.from(msg.hmac);
-      if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
-        log('extension sent wrong secret; closing');
+      if (msg.type !== 'auth' || !hmacOk(nonce, msg.hmac)) {
+        log((kind === 'ext' ? 'extension' : 'another Foxreins copy') + ' sent wrong secret; closing');
         conn.send({ type: 'auth_failed', reason: 'Wrong shared secret. Run: node foxreins-server.js --show-secret' });
         wsClose(socket, 4003);
         return;
       }
       clearTimeout(authTimer);
       conn.authed = true;
-      if (ext && ext.socket !== socket) wsClose(ext.socket, 4000); // newest connection wins
-      ext = conn;
       conn.send({ type: 'auth_ok', version: VERSION });
-      log('Firefox extension connected (' + (msg.version || '?') + ')');
-      audit({ event: 'extension_connected', version: msg.version });
+      if (kind === 'ext') {
+        if (ext && ext.socket !== socket) wsClose(ext.socket, 4000); // newest add-on connection wins
+        ext = conn;
+        log('Firefox extension connected (' + (msg.version || '?') + ')');
+        audit({ event: 'extension_connected', version: msg.version });
+      } else {
+        log('another Foxreins copy is sharing this Firefox connection');
+      }
       return;
     }
-    if (msg.type === 'result' && pending.has(msg.id)) {
+    if (kind === 'ext' && msg.type === 'result' && pending.has(msg.id)) {
       const p = pending.get(msg.id);
       pending.delete(msg.id);
       clearTimeout(p.timer);
       p.resolve(msg);
+    } else if (kind === 'peer' && msg.type === 'call') {
+      // A tool call from another copy: pass it to Firefox and send the answer back.
+      callFirefox(msg.tool, msg.args, Math.min(msg.timeoutMs || 60000, 31 * 60 * 1000))
+        .then((res) => conn.send({ ...res, type: 'result', id: msg.id }));
     }
-  });
+  }, true, head);
 
   const cleanup = () => {
     clearTimeout(authTimer);
@@ -239,21 +256,84 @@ httpServer.on('upgrade', (req, socket) => {
   socket.on('error', cleanup);
 });
 
-let listenError = null;
-httpServer.on('error', (e) => {
-  listenError = e.code === 'EADDRINUSE'
-    ? 'Port ' + PORT + ' is already in use - another copy of the Foxreins server is probably running ' +
-      '(for example Claude desktop AND Claude Code both started one, or an old copy is left over). Close the other one.'
-    : 'Could not start the local listener: ' + e.message;
-  log(listenError + ' Retrying in 5 seconds.');
-  setTimeout(() => httpServer.listen(PORT, HOST), 5000); // take over once the other copy is gone
+// ---- becoming the hub, or a peer of the existing hub
+function tryHub() {
+  role = 'starting';
+  httpServer.listen(PORT, HOST);
+}
+httpServer.on('listening', () => {
+  role = 'hub'; listenError = null;
+  log('listening on ' + HOST + ':' + PORT + ' (localhost only); this copy owns the Firefox connection');
 });
-httpServer.on('listening', () => { listenError = null; log('listening on ' + HOST + ':' + PORT + ' (localhost only)'); });
-httpServer.listen(PORT, HOST);
+httpServer.on('error', (e) => {
+  if (e.code === 'EADDRINUSE') { connectToHub(); return; }
+  listenError = 'Could not start the local listener: ' + e.message;
+  log(listenError + ' Retrying in 5 seconds.');
+  setTimeout(tryHub, 5000);
+});
 
-function callExtension(tool, toolArgs, timeoutMs) {
+const OLD_COPY = 'Port ' + PORT + ' is held by a program that is not a compatible Foxreins server (most likely an ' +
+  'older Foxreins copy left running). Ask the user to quit Claude and Claude Code, or to run update.cmd, which ends it. ' +
+  'Manual way: "netstat -ano | findstr :' + PORT + '" then "taskkill /PID <number> /F".';
+
+function connectToHub() {
+  role = 'starting';
+  const req = http.request({ host: HOST, port: PORT, path: '/foxreins-peer', headers: {
+    Connection: 'Upgrade', Upgrade: 'websocket', 'Sec-WebSocket-Version': '13', 'Sec-WebSocket-Key': crypto.randomBytes(16).toString('base64'),
+  } });
+  const retry = (ms) => setTimeout(tryHub, ms + Math.floor(Math.random() * 400)); // jitter: avoid two copies racing
+  req.on('response', (res) => { // a normal HTTP answer instead of an upgrade: not a compatible hub
+    res.resume();
+    listenError = OLD_COPY; log(listenError + ' Retrying in 5 seconds.');
+    retry(5000);
+  });
+  req.on('error', () => retry(300)); // nobody there any more: try to become the hub
+  req.on('upgrade', (res, socket, head) => {
+    socket.setNoDelay(true);
+    const conn = { socket, send: (o) => wsSend(socket, JSON.stringify(o), true) };
+    attachFrameParser(socket, (text) => {
+      let msg; try { msg = JSON.parse(text); } catch (_) { return; }
+      if (msg.type === 'challenge') conn.send({ type: 'auth', hmac: hmacOf(msg.nonce) });
+      else if (msg.type === 'auth_ok') {
+        hubConn = conn; role = 'peer'; listenError = null;
+        log('another Foxreins copy owns the Firefox connection; sharing it (this is normal with several Claude windows)');
+      } else if (msg.type === 'auth_failed') {
+        listenError = 'Another Foxreins copy is running with a different secret (it started before the secret changed). ' +
+          'Ask the user to quit Claude and Claude Code completely and start again.';
+        log(listenError);
+      } else if (msg.type === 'result' && pending.has(msg.id)) {
+        const p = pending.get(msg.id); pending.delete(msg.id); clearTimeout(p.timer); p.resolve(msg);
+      }
+    }, false, head);
+    let closed = false;
+    const onClose = () => {
+      if (closed) return; closed = true;
+      const wasPeer = hubConn === conn;
+      if (wasPeer) hubConn = null;
+      for (const [id, p] of pending) {
+        clearTimeout(p.timer);
+        p.resolve({ id, ok: false, error: 'The Foxreins copy that owned the Firefox connection closed. Foxreins is switching over; try again in a few seconds.' });
+        pending.delete(id);
+      }
+      retry(wasPeer ? 200 : 5000);
+    };
+    socket.on('close', onClose);
+    socket.on('error', onClose);
+  });
+  req.end();
+}
+
+tryHub();
+
+// Wait briefly while this copy is still deciding whether it is the hub or a peer.
+async function settled(ms) {
+  const until = Date.now() + ms;
+  while (role === 'starting' && Date.now() < until) await new Promise((r) => setTimeout(r, 100));
+}
+
+// Hub: send a call straight to Firefox.
+function callFirefox(tool, toolArgs, timeoutMs) {
   return new Promise((resolve) => {
-    if (listenError) { resolve({ ok: false, error: listenError }); return; }
     if (!ext) {
       resolve({ ok: false, error: 'Firefox is not connected. Ask the user to open Firefox ' +
         'with the Foxreins add-on loaded, and check its toolbar icon shows "ON".' });
@@ -267,6 +347,20 @@ function callExtension(tool, toolArgs, timeoutMs) {
     pending.set(id, { resolve, timer });
     ext.send({ type: 'call', id, tool, args: toolArgs || {} });
   });
+}
+
+async function callExtension(tool, toolArgs, timeoutMs) {
+  await settled(6000);
+  if (role === 'hub') return callFirefox(tool, toolArgs, timeoutMs);
+  if (role === 'peer' && hubConn) {
+    return new Promise((resolve) => {
+      const id = nextId++;
+      const timer = setTimeout(() => { pending.delete(id); resolve({ id, ok: false, error: 'Timed out waiting for Firefox.' }); }, timeoutMs + 5000);
+      pending.set(id, { resolve, timer });
+      hubConn.send({ type: 'call', id, tool, args: toolArgs || {}, timeoutMs });
+    });
+  }
+  return { ok: false, error: listenError || 'Foxreins is still starting; try again in a few seconds.' };
 }
 
 // ---------------------------------------------------------------- tool definitions

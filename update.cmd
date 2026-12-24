@@ -8,9 +8,10 @@ git fetch origin
 if errorlevel 1 goto failed
 git reset --hard origin/main
 if errorlevel 1 goto failed
-for /f "tokens=5" %%p in ('netstat -ano ^| findstr ":8765" ^| findstr "LISTENING"') do taskkill /PID %%p /F >nul 2>&1
+rem Stop every running Foxreins server copy (matched by its command line), so the new version starts clean.
+powershell -NoProfile -Command "Get-CimInstance Win32_Process -Filter \"Name='node.exe'\" | Where-Object { $_.CommandLine -like '*foxreins-server.js*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }" >nul 2>&1
 echo.
-echo Updated. Now restart Claude (tray icon ^> Quit, then start it again).
+echo Updated. Now restart Claude (tray icon ^> Quit, then start it again) and any Claude Code windows.
 echo Firefox reloads the Foxreins add-on by itself once Claude is back.
 pause
 exit /b 0
